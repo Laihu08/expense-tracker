@@ -1750,9 +1750,12 @@
     { item: 'Google Cloud', amount: 220, category: 'Entertainment', detailId: 'googleCloud' },
     { item: 'Apple Cloud', amount: 90, category: 'Entertainment', detailId: 'appleCloud' },
     { item: 'Taiwan insurance', amount: 686, category: 'Health', detailId: 'taiwanInsurance' },
-    { item: 'India insurance', amount: 3500, category: 'Health', endMonth: 2035 * 12 + 6, detailId: 'indiaInsurance' },
-    { item: 'Macbook EMI', amount: 4450, category: 'Entertainment', endMonth: 2027 * 12 + 6, detailId: 'macbookEmi' }
+    { item: 'India insurance', amount: 3500, category: 'Health', detailId: 'indiaInsurance' },
+    { item: 'Macbook EMI', amount: 4450, category: 'Entertainment', detailId: 'macbookEmi' }
   ];
+  // Defaults used until these bills are copied into the Google Sheet.
+  RECURRING_EXPENSES.forEach(expense => { expense.isBuiltIn = true; });
+  const BUILT_IN_EXPENSE_IDS = new Set(RECURRING_EXPENSES.map(expense => expense.detailId));
 
   const CUSTOM_FIXED_EXPENSES_STORAGE_KEY = 'expense-tracker-custom-fixed-expenses';
   const RECURRING_AMOUNT_STORAGE_KEY = 'expense-tracker-recurring-amounts';
@@ -1855,7 +1858,7 @@
 
   function normalizeSyncedFixedExpense(expense) {
     if (!expense || typeof expense.detailId !== 'string' ||
-        !/^customFixed-[\w-]+$/.test(expense.detailId) ||
+        !(/^customFixed-[\w-]+$/.test(expense.detailId) || BUILT_IN_EXPENSE_IDS.has(expense.detailId)) ||
         typeof expense.item !== 'string' || !expense.item.trim() ||
         !Number.isFinite(Number(expense.amount)) || Number(expense.amount) <= 0 ||
         !Object.hasOwn(CATEGORY_META, expense.category)) {
@@ -1876,10 +1879,12 @@
     };
   }
 
-  function replaceCustomFixedExpenses(expenses) {
+  function replaceCustomFixedExpenses(expenses, seededIds = []) {
     const normalized = expenses.map(normalizeSyncedFixedExpense).filter(Boolean);
+    const sheetManagedIds = new Set([...seededIds, ...normalized.map(expense => expense.detailId)]);
     for (let index = RECURRING_EXPENSES.length - 1; index >= 0; index--) {
-      if (RECURRING_EXPENSES[index].isCustomFixed) RECURRING_EXPENSES.splice(index, 1);
+      const { isCustomFixed, detailId } = RECURRING_EXPENSES[index];
+      if (isCustomFixed || sheetManagedIds.has(detailId)) RECURRING_EXPENSES.splice(index, 1);
     }
     customFixedExpenses = normalized;
     RECURRING_EXPENSES.push(...normalized);
@@ -1942,6 +1947,56 @@
       }
     }
     return merged;
+  }
+
+  async function seedBuiltInExpenses(serverExpenses, seededIds) {
+    const unchanged = { expenses: serverExpenses, seededIds };
+    const pending = RECURRING_EXPENSES.filter(expense =>
+      expense.isBuiltIn && !seededIds.includes(expense.detailId)
+    );
+    // Never copy defaults over edits that exist here but could not be read.
+    if (!pending.length || recurringStorageReadFailed) return unchanged;
+
+    const now = new Date();
+    const currentMonth = now.getFullYear() * 12 + now.getMonth();
+    const seeds = pending.map(expense => {
+      const amount = getRecurringAmount(expense, currentMonth);
+      const details = getRecurringDetails(expense, amount);
+      return {
+        detailId: expense.detailId,
+        item: details.title,
+        description: details.description,
+        amount,
+        category: expense.category,
+        ...getFixedExpenseDates(expense, details.fields),
+        details: {
+          ...details,
+          ...(amount !== expense.amount ? {
+            history: [{
+              before: recurringAmountOverrides[expense.detailId].startMonth,
+              amount: expense.amount,
+              category: expense.category
+            }]
+          } : {})
+        }
+      };
+    });
+
+    try {
+      const result = await postExpenseApi({ action: 'seedFixedExpenses', expenses: seeds });
+      const knownIds = new Set(serverExpenses.map(expense => expense.detailId));
+      return {
+        expenses: [
+          ...serverExpenses,
+          ...result.fixedExpenses.filter(expense => !knownIds.has(expense.detailId))
+        ],
+        seededIds: result.seededFixedExpenseIds
+      };
+    } catch (error) {
+      console.error('Could not copy recurring bills to the sheet:', error);
+      showToast('❌ Could not sync recurring bills.');
+      return unchanged;
+    }
   }
 
   function getCatMeta(cat) {
@@ -2033,8 +2088,25 @@
     return Number(n).toLocaleString();
   }
 
+  // The sheet stores earlier values as { before: monthKey, amount, category }.
+  function getPastRecurringValues(expense, monthKey) {
+    const history = expense.isCustomFixed ? expense.details?.history : null;
+    if (!Array.isArray(history)) return null;
+    return history
+      .filter(entry => Number.isInteger(entry?.before) && monthKey < entry.before)
+      .sort((a, b) => a.before - b.before)[0] || null;
+  }
+
+  function getRecurringCategory(expense, monthKey) {
+    const category = getPastRecurringValues(expense, monthKey)?.category;
+    return Object.hasOwn(CATEGORY_META, category) ? category : expense.category || 'Bills';
+  }
+
   function getRecurringAmount(expense, monthKey) {
-    if (expense.isCustomFixed) return expense.amount;
+    if (expense.isCustomFixed) {
+      const amount = getPastRecurringValues(expense, monthKey)?.amount;
+      return Number.isFinite(amount) && amount > 0 ? amount : expense.amount;
+    }
     const override = recurringAmountOverrides[expense.detailId];
     return override && monthKey >= override.startMonth
       ? override.amount
@@ -2062,6 +2134,27 @@
     })[character]);
   }
 
+  // Detail blocks take priority over the sheet's Start Date and End Date columns.
+  function getFixedExpenseDates(expense, fields) {
+    const findField = (key, type) => fields.find(field => field.key === key && field.type === type);
+    const period = fields.find(field => field.type === 'monthRange');
+    const monthDate = (monthKey, endOfMonth) => {
+      if (!Number.isInteger(monthKey)) return '';
+      const year = Math.floor(monthKey / 12);
+      const day = endOfMonth ? new Date(year, monthKey % 12 + 1, 0).getDate() : 1;
+      return `${getMonthKeyInput(monthKey)}-${String(day).padStart(2, '0')}`;
+    };
+
+    return {
+      startDate: findField('startDate', 'date')?.value ||
+        monthDate(period?.startMonth ?? findField('policyStarted', 'month')?.monthKey, false) ||
+        expense.startDate || '',
+      endDate: findField('endDate', 'date')?.value ||
+        monthDate(period?.endMonth ?? findField('premiumsThrough', 'month')?.monthKey, true) ||
+        expense.endDate || ''
+    };
+  }
+
   function getRemainingPayments(detailId, now = new Date(), fields = []) {
     const currentMonth = now.getFullYear() * 12 + now.getMonth();
     const paymentField = fields.find(field => field.type === 'computedPayments');
@@ -2086,31 +2179,32 @@
       ? fields.find(field => field.key === paymentField.endKey)
       : null;
     const startMonth = period?.startMonth ?? getFieldMonth(startField) ?? currentMonth;
-    const endMonth = period?.endMonth ?? getFieldMonth(endField);
+    let endMonth = period?.endMonth ?? getFieldMonth(endField);
     if (!Number.isInteger(endMonth)) return 0;
 
-    const firstUnpaidMonth = Math.max(startMonth, currentMonth + (paymentField.countCurrentMonth ? 0 : 1));
+    // Bills fall due on the start date's day, or on the 1st when only months are known.
+    const startDay = startField?.type === 'date' && isValidIsoDate(startField.value)
+      ? Number(startField.value.slice(8))
+      : 1;
+    const dueDayIn = monthKey =>
+      Math.min(startDay, new Date(Math.floor(monthKey / 12), monthKey % 12 + 1, 0).getDate());
+
+    // No payment falls in the final month if it ends before the monthly due day.
+    if (endField?.type === 'date' && isValidIsoDate(endField.value) &&
+        dueDayIn(endMonth) > Number(endField.value.slice(8))) {
+      endMonth -= 1;
+    }
+
+    // This month's payment counts as paid from its due day onwards.
+    const currentMonthPaid = now.getDate() >= dueDayIn(currentMonth);
+    const firstUnpaidMonth = Math.max(startMonth, currentMonth + (currentMonthPaid ? 1 : 0));
     return Math.max(0, endMonth - firstUnpaidMonth + 1);
   }
 
   function getRecurringOccurrence(expense, year, month) {
     const details = getRecurringDetails(expense, getRecurringAmount(expense, year * 12 + month));
     const monthKey = year * 12 + month;
-    if (!expense.isCustomFixed) {
-      const currentDate = new Date();
-      const currentMonthKey = currentDate.getFullYear() * 12 + currentDate.getMonth();
-      if (monthKey < currentMonthKey) return null;
-
-      const period = details.fields.find(field => field.type === 'monthRange');
-      const endField = details.fields.find(field => field.key === 'premiumsThrough' && field.type === 'month');
-      const endMonthKey = period?.endMonth ?? endField?.monthKey ?? expense.endMonth;
-      if (Number.isInteger(endMonthKey) && monthKey > endMonthKey) return null;
-      return `${year}-${String(month + 1).padStart(2, '0')}-01`;
-    }
-
-    const dateFields = new Map(details.fields.filter(field => field.type === 'date').map(field => [field.key, field.value]));
-    const startDate = dateFields.get('startDate') || expense.startDate || '';
-    const endDate = dateFields.get('endDate') || expense.endDate || '';
+    const { startDate, endDate } = getFixedExpenseDates(expense, details.fields);
     if ((startDate && !isValidIsoDate(startDate)) ||
         (endDate && !isValidIsoDate(endDate)) ||
         (startDate && endDate && startDate > endDate)) return null;
@@ -2157,8 +2251,7 @@
             key: 'remainingEmis',
             label: 'Remaining EMIs',
             type: 'computedPayments',
-            periodKey: 'emiPeriod',
-            countCurrentMonth: false
+            periodKey: 'emiPeriod'
           }
         ]
       };
@@ -2177,15 +2270,14 @@
             key: 'premiumsThrough',
             label: 'Premiums through',
             type: 'month',
-            monthKey: 2035 * 12 + 6
+            monthKey: 2035 * 12 + 5
           },
           {
             key: 'paymentsRemaining',
             label: 'Payments remaining',
             type: 'computedPayments',
             startKey: 'policyStarted',
-            endKey: 'premiumsThrough',
-            countCurrentMonth: true
+            endKey: 'premiumsThrough'
           }
         ]
       };
@@ -2206,8 +2298,7 @@
                 label: 'Payments remaining',
                 type: 'computedPayments',
                 ...(expense.startDate ? { startKey: 'startDate' } : {}),
-                endKey: 'endDate',
-                countCurrentMonth: true
+                endKey: 'endDate'
               }
             ] : [])
           ]
@@ -2238,7 +2329,8 @@
     });
     const existingKeys = new Set(mergedFields.map(field => field.key));
     defaults.fields.forEach(field => {
-      if ((field.key === 'category' || field.type === 'computedPayments') && !existingKeys.has(field.key)) {
+      if ((field.key === 'category' || field.type === 'date' || field.type === 'computedPayments') &&
+          !existingKeys.has(field.key)) {
         mergedFields.push(field);
       }
     });
@@ -2419,7 +2511,7 @@
         return occurrenceDate ? {
           ...expense,
           amount: getRecurringAmount(expense, monthKey),
-          category: expense.category || 'Bills',
+          category: getRecurringCategory(expense, monthKey),
           date: occurrenceDate,
           isRecurring: true
         } : null;
@@ -2724,8 +2816,7 @@
 
     const expense = RECURRING_EXPENSES.find(row => row.detailId === activeRecurringDetailId);
     const details = readRecurringDetailsForm();
-    const startDate = details.fields.find(field => field.key === 'startDate' && field.type === 'date')?.value;
-    const endDate = details.fields.find(field => field.key === 'endDate' && field.type === 'date')?.value;
+    const { startDate, endDate } = getFixedExpenseDates(expense || {}, details.fields);
     const hasInvalidField = !details.title || !details.description ||
       details.fields.some(field => !field.label ||
         (field.type === 'text' && !field.value) ||
@@ -3002,8 +3093,14 @@
       }
       fixedExpenseSyncEnabled = result.features?.fixedExpenses === true && Array.isArray(result.fixedExpenses);
       if (fixedExpenseSyncEnabled) {
-        const syncedFixedExpenses = await migrateLocalFixedExpenses(result.fixedExpenses);
-        replaceCustomFixedExpenses(syncedFixedExpenses);
+        let synced = {
+          expenses: await migrateLocalFixedExpenses(result.fixedExpenses),
+          seededIds: result.seededFixedExpenseIds || []
+        };
+        if (result.features.builtInFixedExpenses === true) {
+          synced = await seedBuiltInExpenses(synced.expenses, synced.seededIds);
+        }
+        replaceCustomFixedExpenses(synced.expenses, synced.seededIds);
       }
       allData = result.data;
       renderDashboard(allData);

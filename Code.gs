@@ -12,6 +12,11 @@ const FIXED_EXPENSE_HEADERS = [
   'Created At',
   'Updated At'
 ];
+const BUILT_IN_FIXED_EXPENSE_IDS = [
+  'phoneBill', 'netflix', 'googleCloud', 'appleCloud',
+  'taiwanInsurance', 'indiaInsurance', 'macbookEmi'
+];
+const SEEDED_FIXED_EXPENSES_PROPERTY = 'seededFixedExpenseIds';
 const CATEGORIES = [
   'Food', 'Transport', 'Shopping', 'Bills', 'Market', 'Grocery',
   'Entertainment', 'Health', 'Fuel', 'Other'
@@ -52,6 +57,11 @@ function normalizeIsoDate_(value) {
   }
   const text = String(value).trim();
   return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : '';
+}
+
+function isFixedExpenseId_(detailId) {
+  return /^customFixed-[\w-]+$/.test(detailId) ||
+    BUILT_IN_FIXED_EXPENSE_IDS.indexOf(detailId) !== -1;
 }
 
 function validateFixedExpense_(data) {
@@ -122,7 +132,7 @@ function addFixedExpense_(data) {
   const sheet = getFixedExpenseSheet_(true);
   const fixed = validateFixedExpense_(data);
   const requestedId = String(data.detailId || '');
-  const detailId = /^customFixed-[\w-]+$/.test(requestedId)
+  const detailId = isFixedExpenseId_(requestedId)
     ? requestedId
     : `customFixed-${Utilities.getUuid()}`;
   if (findFixedExpenseRow_(sheet, detailId) !== -1) {
@@ -144,6 +154,28 @@ function addFixedExpense_(data) {
   return { detailId, ...fixed };
 }
 
+function currentMonthKey_() {
+  const timeZone = SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone();
+  const [year, month] = Utilities.formatDate(new Date(), timeZone, 'yyyy-MM')
+    .split('-').map(Number);
+  return year * 12 + month - 1;
+}
+
+// Records the amount and category that applied before this month, so that
+// editing a bill does not change the totals of earlier months.
+function detailsWithHistory_(previous, next) {
+  const saved = previous.details && previous.details.history;
+  const history = Array.isArray(saved) ? saved.slice() : [];
+  const month = currentMonthKey_();
+  const changed = previous.amount !== next.amount || previous.category !== next.category;
+  if (changed && !history.some(entry => entry.before === month)) {
+    history.push({ before: month, amount: previous.amount, category: previous.category });
+  }
+
+  const details = next.details || previous.details;
+  return history.length ? { ...details, history } : details;
+}
+
 function editFixedExpense_(data) {
   const sheet = getFixedExpenseSheet_(false);
   const detailId = String(data.detailId || '');
@@ -151,7 +183,9 @@ function editFixedExpense_(data) {
   if (rowNumber === -1) throw new Error('Fixed expense was not found');
 
   const fixed = validateFixedExpense_(data);
-  const createdAt = sheet.getRange(rowNumber, 9).getValue() || new Date();
+  const row = sheet.getRange(rowNumber, 1, 1, FIXED_EXPENSE_HEADERS.length).getValues()[0];
+  fixed.details = detailsWithHistory_(fixedExpenseFromRow_(row), fixed);
+  const createdAt = row[8] || new Date();
   sheet.getRange(rowNumber, 1, 1, FIXED_EXPENSE_HEADERS.length).setValues([[
     detailId,
     fixed.item,
@@ -175,12 +209,44 @@ function deleteFixedExpense_(data) {
   sheet.deleteRow(rowNumber);
 }
 
+function getSeededFixedExpenseIds_() {
+  const saved = PropertiesService.getScriptProperties()
+    .getProperty(SEEDED_FIXED_EXPENSES_PROPERTY);
+  return saved ? JSON.parse(saved) : [];
+}
+
+// Copies each built-in bill into the sheet only once, so a bill that is later
+// deleted does not come back.
+function seedFixedExpenses_(data) {
+  const seededIds = getSeededFixedExpenseIds_();
+  const expenses = Array.isArray(data.expenses) ? data.expenses : [];
+
+  expenses.forEach(expense => {
+    const detailId = String(expense.detailId || '');
+    if (BUILT_IN_FIXED_EXPENSE_IDS.indexOf(detailId) === -1 ||
+        seededIds.indexOf(detailId) !== -1) {
+      return;
+    }
+    if (findFixedExpenseRow_(getFixedExpenseSheet_(true), detailId) === -1) {
+      addFixedExpense_(expense);
+    }
+    seededIds.push(detailId);
+    PropertiesService.getScriptProperties()
+      .setProperty(SEEDED_FIXED_EXPENSES_PROPERTY, JSON.stringify(seededIds));
+  });
+
+  return { fixedExpenses: listFixedExpenses_(), seededFixedExpenseIds: seededIds };
+}
+
 function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
     const data = JSON.parse(e.postData.contents);
 
+    if (data.action === 'seedFixedExpenses') {
+      return jsonResponse({ status: 'success', ...seedFixedExpenses_(data) });
+    }
     if (data.action === 'addFixedExpense') {
       return jsonResponse({ status: 'success', fixedExpense: addFixedExpense_(data) });
     }
@@ -249,7 +315,8 @@ function doGet() {
       status: 'success',
       data: data,
       fixedExpenses: listFixedExpenses_(),
-      features: { fixedExpenses: true }
+      seededFixedExpenseIds: getSeededFixedExpenseIds_(),
+      features: { fixedExpenses: true, builtInFixedExpenses: true }
     });
   } catch (error) {
     return jsonResponse({ status: 'error', message: error.message });
